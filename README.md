@@ -471,6 +471,11 @@ If the Kotlin compiler can't find generated sources:
 
 ### Incremental compilation issues
 
+With `<incremental>true</incremental>`, the plugin keeps the list of sources from the last successful
+run in `cachesDir` and tells KSP which `.kt`/`.java` files were added, changed or removed since then.
+Changes to `pom.xml`, the classpath, processor jars, processor options or Kotlin compiler settings
+(language/API version, JVM target) trigger a full rebuild.
+
 If incremental compilation causes problems:
 
 1. Disable it: `<incremental>false</incremental>`
