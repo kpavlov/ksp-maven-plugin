@@ -66,7 +66,7 @@ internal class KspMojoExecutor(
 
         logProcessorsFound(processorJars)
 
-        executeKsp()
+        executeKsp(processorJars)
 
         if (params.addGeneratedSourcesToCompile) {
             addGeneratedSources()
@@ -86,11 +86,70 @@ internal class KspMojoExecutor(
         }
     }
 
-    private fun executeKsp() {
+    private fun executeKsp(processorJars: List<File>) {
         val processorProviders = loadProcessorProviders()
-        val kspConfig = createKspConfig()
+        val settings = resolveCompilerSettings()
+        val incrementalState =
+            if (params.incremental) {
+                createIncrementalState(
+                    processorJars,
+                    processorProviders,
+                    settings,
+                )
+            } else {
+                null
+            }
+        val kspConfig = createKspConfig(settings, incrementalState)
 
-        executeProcessing(kspConfig, processorProviders)
+        executeProcessing(kspConfig, processorProviders, incrementalState)
+    }
+
+    private fun createIncrementalState(
+        processorJars: List<File>,
+        processorProviders: List<SymbolProcessorProvider>,
+        settings: CompilerSettings,
+    ): IncrementalState {
+        val project = params.project
+        val runStart = System.currentTimeMillis()
+        // The scope's own output is rewritten by every compile; tracking it would force a full rebuild each time
+        val ownOutputDir =
+            File(
+                if (scope ==
+                    ProcessingScope.MAIN
+                ) {
+                    project.build.outputDirectory
+                } else {
+                    project.build.testOutputDirectory
+                },
+            ).absoluteFile
+        return IncrementalState.prepare(
+            cachesDir = params.getActualCachesDir(),
+            sources =
+                IncrementalState.collectSources(
+                    listOf(params.getActualSourceDirectory()) + params.sourceDirs,
+                ),
+            fingerprint =
+                IncrementalState.fingerprint(
+                    pom = project.file ?: File(project.basedir, "pom.xml"),
+                    classpath =
+                        scope.getClasspathElements(project).map(::File).filter {
+                            it.absoluteFile !=
+                                ownOutputDir
+                        },
+                    processorJars = processorJars,
+                    processorOptions = params.processorOptions,
+                    settings =
+                        listOf(
+                            settings,
+                            // Active processors after includes/excludes, wherever those were configured
+                            processorProviders.map { it::class.java.name }.sorted(),
+                            params.jvmDefaultMode,
+                            params.mapAnnotationArgumentsInJava,
+                            params.experimentalPsiResolution,
+                        ),
+                ),
+            runStart = runStart,
+        )
     }
 
     private fun loadProcessorProviders(): List<SymbolProcessorProvider> {
@@ -139,7 +198,7 @@ internal class KspMojoExecutor(
         return providers
     }
 
-    private fun createKspConfig(): KSPJvmConfig {
+    private fun resolveCompilerSettings(): CompilerSettings {
         val project = params.project
         val kotlinConfig =
             project.build
@@ -184,12 +243,26 @@ internal class KspMojoExecutor(
                         "kotlin.compiler.allWarningsAsErrors",
                     )?.toBoolean() == true
 
+        return CompilerSettings(
+            languageVersion = resolvedLanguageVersion,
+            apiVersion = resolvedApiVersion,
+            jvmTarget = resolvedJvmTarget,
+            jdkHome = resolvedJdkHome,
+            allWarningsAsErrors = resolvedAllWarningsAsErrors,
+        )
+    }
+
+    private fun createKspConfig(
+        settings: CompilerSettings,
+        incrementalState: IncrementalState?,
+    ): KSPJvmConfig {
+        val project = params.project
         val kspJvmConfig =
             KSPJvmConfig(
                 javaSourceRoots = params.sourceDirs,
                 javaOutputDir = params.getActualJavaOutputDir(),
-                jdkHome = File(resolvedJdkHome),
-                jvmTarget = resolvedJvmTarget,
+                jdkHome = File(settings.jdkHome),
+                jvmTarget = settings.jvmTarget,
                 jvmDefaultMode = params.jvmDefaultMode,
                 moduleName = params.moduleName,
                 sourceRoots = listOf(params.getActualSourceDirectory()),
@@ -198,7 +271,7 @@ internal class KspMojoExecutor(
                 friends = emptyList(),
                 processorOptions = params.processorOptions,
                 projectBaseDir = project.basedir,
-                outputBaseDir = File(project.build.outputDirectory),
+                outputBaseDir = commonOutputBaseDir(),
                 cachesDir = params.getActualCachesDir(),
                 classOutputDir = params.getActualClassOutputDir(),
                 kotlinOutputDir = params.getActualKotlinOutputDir(),
@@ -209,12 +282,12 @@ internal class KspMojoExecutor(
                         incrementalLoggingEnabled = params.incrementalLoggingEnabled,
                         dependencyGraphOriginName = params.dependencyGraphOriginName,
                     ),
-                modifiedSources = mutableListOf(),
-                removedSources = mutableListOf(),
-                changedClasses = mutableListOf(),
-                languageVersion = resolvedLanguageVersion,
-                apiVersion = resolvedApiVersion,
-                allWarningsAsErrors = resolvedAllWarningsAsErrors,
+                modifiedSources = incrementalState?.modified.orEmpty(),
+                removedSources = incrementalState?.removed.orEmpty(),
+                changedClasses = emptyList(),
+                languageVersion = settings.languageVersion,
+                apiVersion = settings.apiVersion,
+                allWarningsAsErrors = settings.allWarningsAsErrors,
                 mapAnnotationArgumentsInJava = params.mapAnnotationArgumentsInJava,
                 experimentalPsiResolution = params.experimentalPsiResolution,
             )
@@ -230,9 +303,26 @@ internal class KspMojoExecutor(
         return kspJvmConfig
     }
 
+    /**
+     * KSP stores incremental backups at paths relative to `outputBaseDir`,
+     * so it must be a common ancestor of every output directory.
+     */
+    private fun commonOutputBaseDir(): File =
+        listOf(
+            params.getActualKotlinOutputDir(),
+            params.getActualJavaOutputDir(),
+            params.getActualClassOutputDir(),
+            params.getActualResourceOutputDir(),
+        ).map { it.absoluteFile.toPath().normalize() }
+            .reduce { base, dir ->
+                generateSequence(base) { it.parent }.firstOrNull { dir.startsWith(it) }
+                    ?: base
+            }.toFile()
+
     private fun executeProcessing(
         kspConfig: KSPJvmConfig,
         processorProviders: List<SymbolProcessorProvider>,
+        incrementalState: IncrementalState?,
     ) {
         // Create a new KotlinSymbolProcessing instance for each execution
         // to ensure complete isolation in parallel builds
@@ -254,6 +344,7 @@ internal class KspMojoExecutor(
         try {
             val exitCode = processing.execute()
             logIncrementalChanges(kspConfig)
+            if (exitCode == KotlinSymbolProcessing.ExitCode.OK) incrementalState?.commit()
             handleExecutionResult(exitCode)
         } catch (ex: MojoFailureException) {
             throw ex
@@ -384,3 +475,12 @@ internal class KspMojoExecutor(
         scope.addResource(params.project, resource)
     }
 }
+
+/** Kotlin compiler settings resolved from Mojo parameters, `kotlin-maven-plugin` config and project properties. */
+private data class CompilerSettings(
+    val languageVersion: String,
+    val apiVersion: String,
+    val jvmTarget: String,
+    val jdkHome: String,
+    val allWarningsAsErrors: Boolean,
+)

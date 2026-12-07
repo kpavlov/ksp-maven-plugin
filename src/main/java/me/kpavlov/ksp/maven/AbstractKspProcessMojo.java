@@ -136,8 +136,10 @@ public abstract class AbstractKspProcessMojo extends AbstractMojo implements Ksp
     /**
      * Enable incremental processing.
      *
-     * <p>When enabled, KSP will only process files that have changed since the last build.
-     * This can significantly improve build times for large projects.</p>
+     * <p>When enabled, the plugin reports the Kotlin/Java sources added, changed or removed since
+     * the last successful run, and KSP reprocesses only the files affected by them.
+     * Changes to {@code pom.xml}, the classpath, processor jars, processor options
+     * or Kotlin compiler settings trigger a full rebuild.</p>
      *
      * @since 0.1.0
      */
